@@ -1,0 +1,9 @@
+{
+  "appId": "com.techcorner.fastphotostamp",
+  "appName": "FAST Photo Stamp",
+  "webDir": "www",
+  "bundledWebRuntime": false,
+  "android": {
+    "allowMixedContent": true
+  }
+}
