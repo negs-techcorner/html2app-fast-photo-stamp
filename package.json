@@ -1,0 +1,10 @@
+{
+  "name": "fast-photo-stamp",
+  "version": "1.4.1",
+  "private": true,
+  "dependencies": {
+    "@capacitor/core": "^6.1.2",
+    "@capacitor/cli": "^6.1.2",
+    "@capacitor/android": "^6.1.2"
+  }
+}
