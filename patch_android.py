@@ -131,6 +131,85 @@ public class MainActivity extends BridgeActivity {
                 .show();
     }
 
+    // Simpan video: remux ke MP4/WebM standar (agar durasi & indeks benar), jika gagal salin apa adanya
+    private boolean remuxVideo(java.io.File src, android.os.ParcelFileDescriptor pfd, boolean webm) {
+        android.media.MediaExtractor ex = new android.media.MediaExtractor();
+        android.media.MediaMuxer mx = null;
+        try {
+            ex.setDataSource(src.getAbsolutePath());
+            mx = new android.media.MediaMuxer(pfd.getFileDescriptor(), webm
+                ? android.media.MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM
+                : android.media.MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+            int n = ex.getTrackCount();
+            int[] map = new int[n];
+            for (int i = 0; i < n; i++) {
+                ex.selectTrack(i);
+                map[i] = mx.addTrack(ex.getTrackFormat(i));
+            }
+            mx.start();
+            java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocate(1 << 20);
+            android.media.MediaCodec.BufferInfo bi = new android.media.MediaCodec.BufferInfo();
+            while (true) {
+                buf.clear();
+                int sz = ex.readSampleData(buf, 0);
+                if (sz < 0) break;
+                bi.offset = 0;
+                bi.size = sz;
+                bi.presentationTimeUs = ex.getSampleTime();
+                bi.flags = (ex.getSampleFlags() & android.media.MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+                    ? android.media.MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
+                mx.writeSampleData(map[ex.getSampleTrackIndex()], buf, bi);
+                ex.advance();
+            }
+            mx.stop();
+            mx.release();
+            mx = null;
+            return true;
+        } catch (Exception e) {
+            try { if (mx != null) mx.release(); } catch (Exception e2) { }
+            return false;
+        } finally {
+            ex.release();
+        }
+    }
+
+    private boolean finishVideo(java.io.File tmp, String name, String mime) {
+        Uri uri = null;
+        try {
+            ContentValues v = new ContentValues();
+            v.put(MediaStore.Video.Media.DISPLAY_NAME, name);
+            v.put(MediaStore.Video.Media.MIME_TYPE, mime);
+            v.put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/PhotoStamp");
+            v.put(MediaStore.Video.Media.IS_PENDING, 1);
+            uri = getContentResolver().insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v);
+            if (uri == null) return false;
+            boolean ok;
+            android.os.ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "rw");
+            try {
+                ok = remuxVideo(tmp, pfd, mime.contains("webm"));
+            } finally {
+                pfd.close();
+            }
+            if (!ok) {
+                try (java.io.InputStream in = new java.io.FileInputStream(tmp);
+                     OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
+                    byte[] b = new byte[65536];
+                    int r;
+                    while ((r = in.read(b)) > 0) out.write(b, 0, r);
+                }
+            }
+            ContentValues done = new ContentValues();
+            done.put(MediaStore.Video.Media.IS_PENDING, 0);
+            getContentResolver().update(uri, done, null, null);
+            getSharedPreferences("files", MODE_PRIVATE).edit().putString("last", uri.toString()).putString("lastType", "video/*").apply();
+            tmp.delete();
+            return true;
+        } catch (Exception e) {
+            if (uri != null) getContentResolver().delete(uri, null, null);
+            return false;
+        }
+    }
+
     // Pemindai kamera: daftar semua ID kamera yang bisa dibaca aplikasi (untuk mencari lensa ultrawide)
     private static final String NL = System.getProperty("line.separator");
 
@@ -325,23 +404,20 @@ public class MainActivity extends BridgeActivity {
                 }
             });
         }
-        // Rekam video: ditulis bertahap ke Movies/PhotoStamp agar tidak memenuhi memori
-        private Uri vUri;
+        // Rekam video: ditulis bertahap ke file sementara, lalu dirapikan (remux) menjadi MP4/WebM standar
+        private java.io.File vTmp;
         private OutputStream vOut;
+        private String vName, vMime;
 
         @JavascriptInterface public boolean videoBegin(String name, String mime) {
             if (Build.VERSION.SDK_INT < 29) return false;
             try {
-                if (vOut != null) videoEnd();
-                ContentValues v = new ContentValues();
-                v.put(MediaStore.Video.Media.DISPLAY_NAME, name);
-                v.put(MediaStore.Video.Media.MIME_TYPE, mime);
-                v.put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/PhotoStamp");
-                v.put(MediaStore.Video.Media.IS_PENDING, 1);
-                vUri = getContentResolver().insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v);
-                if (vUri == null) return false;
-                vOut = getContentResolver().openOutputStream(vUri);
-                return vOut != null;
+                if (vOut != null) vOut.close();
+                vName = name;
+                vMime = mime;
+                vTmp = new java.io.File(getCacheDir(), "rec.tmp");
+                vOut = new java.io.FileOutputStream(vTmp);
+                return true;
             } catch (Exception e) {
                 return false;
             }
@@ -360,15 +436,18 @@ public class MainActivity extends BridgeActivity {
             if (vOut == null) return false;
             try {
                 vOut.close();
-                vOut = null;
-                ContentValues v = new ContentValues();
-                v.put(MediaStore.Video.Media.IS_PENDING, 0);
-                getContentResolver().update(vUri, v, null, null);
-                getSharedPreferences("files", MODE_PRIVATE).edit().putString("last", vUri.toString()).putString("lastType", "video/*").apply();
-                return true;
             } catch (Exception e) {
                 return false;
             }
+            vOut = null;
+            final java.io.File tmp = vTmp;
+            final String name = vName, mime = vMime;
+            new Thread(() -> {
+                boolean ok = finishVideo(tmp, name, mime);
+                runOnUiThread(() -> bridge.getWebView().evaluateJavascript(
+                    "window.__videoDone&&window.__videoDone(" + ok + ")", null));
+            }).start();
+            return true;
         }
 
         @JavascriptInterface public void scanCameras() {
